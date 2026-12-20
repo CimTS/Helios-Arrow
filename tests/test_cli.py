@@ -227,3 +227,14 @@ def test_double_root_slash_cannot_alias_the_project(checkout):
     with pytest.raises(SystemExit):
         run(root, out)
     assert not (root / "out").exists()
+
+
+def test_output_dir_refuses_path_inside_nonexistent_repo_root(tmp_path):
+    import importlib.util
+
+    assert importlib.util.find_spec("helios.files") is not None
+    from helios import files
+
+    ghost_root = tmp_path / "ghost_repo"
+    with pytest.raises(ValueError, match="output would modify the target repository"):
+        files.output_dir(ghost_root, ghost_root / "nested-out")

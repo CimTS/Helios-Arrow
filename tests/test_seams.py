@@ -177,3 +177,41 @@ def test_alert_bytes_and_line_thresholds_are_independent(checkout):
     result = checkout.run("--preload-warn-kb", "42")
     assert result.returncode == 0, result.stderr
     assert not checkout.compare_scan(preload_warn_kb=42)[0]["files"][0]["oversized"]
+
+
+def test_shared_selector_weight_decreases_as_fanout_grows(checkout):
+    # Two functions sharing #tight get edge weight 18 // 2 = 9 (cohesion 27),
+    # while five functions sharing #noisy get edge weight 18 // 5 = 3 per pair.
+    # If // were mutated to *, noisy pair weight would jump to 18 * 5 = 90 and outscore tight.
+    def js_fn(name, sel, lines=22):
+        body = "".join("  // pad\n" for _ in range(lines - 3))
+        return f"function {name}() {{\n{body}  return $('#{sel}');\n}}\n"
+
+    text = (
+        js_fn("tightA", "tight")
+        + js_fn("tightB", "tight")
+        + "".join(js_fn(f"noisy{i}", "noisy", 16) for i in range(5))
+    )
+    run = checkout.source("ui.js", text)
+    assert run.returncode == 0, run.stderr
+    choices = checkout.ranked()[1]
+    tight_seam = next(s for s in choices if names(s) == ["tightA", "tightB"])
+    noisy_seam = next(s for s in choices if set(names(s)) == {f"noisy{i}" for i in range(5)})
+    # tight: weight=18//2=9 -> cohesion=27 (under * mutation: cohesion=42, +15 score)
+    # noisy: 10 pairs * (18//5=3) = 30 -> cohesion=22 (under * mutation: cohesion=42, +20 score)
+    assert tight_seam["score"] == 124
+    assert noisy_seam["score"] < 140
+
+
+def test_cohesion_normalizes_by_group_size(checkout):
+    # Four 12-line functions sharing one read-only module global (weight = 10 // 4 = 2 per pair -> 6 pairs -> weight = 12).
+    # With // (len(group) - 1): cohesion = min(42, 3 * 12 // 3) = 12 -> score = 106.
+    # With * (len(group) - 1):  cohesion = min(42, 3 * 12 * 3) = 42  -> score = 136.
+    text = "SHARED_CFG = 1\n" + "".join(
+        padded(f"fn_{i}", "return SHARED_CFG", 12) for i in range(4)
+    )
+    run = checkout.source("cfg.py", text)
+    assert run.returncode == 0, run.stderr
+    choices = checkout.ranked()[1]
+    seam = next(s for s in choices if len(s["members"]) == 4)
+    assert seam["score"] == 106
