@@ -6,9 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from helios import cards
-from helios.scan import scan
-
 
 @pytest.fixture
 def consumers(monkeypatch):
@@ -63,13 +60,18 @@ def add_wiring(root):
 
 
 @pytest.mark.parametrize(("over", "expected"), [(0, True), (1, False)])
-def test_inclusive_cap_counts_every_raw_byte_and_never_just_the_seam(tmp_path, over, expected):
-    path = make_js(tmp_path)
-    add_wiring(tmp_path)
-    total = sum(p.stat().st_size for p in tmp_path.iterdir())
+def test_inclusive_cap_counts_every_raw_byte_and_never_just_the_seam(checkout, over, expected):
+    path = make_js(checkout.root)
+    add_wiring(checkout.root)
+    total = sum(
+        (checkout.root / name).stat().st_size
+        for name in ("game.js", "index.html", "sw.js", "version.js")
+    )
     with path.open("ab") as f:
         f.write(b"//" + b"z" * (75_000 + over - total - 2))
-    audit, backlog = scan(tmp_path, only="game.js")
+    result = checkout.run("--only", "game.js")
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan(only="game.js")
     row = audit["files"][0]
     assert row["seams"][0]["bytes"] < 2000
     assert row["preload"] == {
@@ -89,28 +91,32 @@ def test_inclusive_cap_counts_every_raw_byte_and_never_just_the_seam(tmp_path, o
         assert "preload" in row["withheld"]
 
 
-def test_oversize_target_by_itself_never_becomes_a_card(tmp_path):
-    path = make_js(tmp_path)
+def test_oversize_target_by_itself_never_becomes_a_card(checkout):
+    path = make_js(checkout.root)
     with path.open("ab") as f:
         f.write(b"//" + b"x" * 75000)
-    audit, backlog = scan(tmp_path)
+    result = checkout.run()
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan()
     assert audit["files"][0]["seams"] and not backlog
 
 
-def test_real_laf_and_aurora_all_languages(tmp_path, consumers):
-    game = tmp_path / "site/slotchinko"
+def test_real_laf_and_aurora_all_languages(checkout, consumers):
+    game = checkout.root / "site/slotchinko"
     make_js(game)
     add_wiring(game)
-    (tmp_path / "dashboard").mkdir()
-    (tmp_path / "dashboard/server.py").write_text(
+    (checkout.root / "dashboard").mkdir()
+    (checkout.root / "dashboard/server.py").write_text(
         "def render(n):\n" + "    n += 1\n" * 40 + "    return n\n"
     )
-    (tmp_path / "dashboard_ui.py").write_text("x = 1\n")
-    (tmp_path / "surface_baseline.json").write_text("{}\n")
-    (tmp_path / "camera.gd").write_text(
+    (checkout.root / "dashboard_ui.py").write_text("x = 1\n")
+    (checkout.root / "surface_baseline.json").write_text("{}\n")
+    (checkout.root / "camera.gd").write_text(
         "class_name Controller\nfunc pan():\n" + "    $Camera.move()\n" * 41
     )
-    audit, backlog = scan(tmp_path, project="my-app", max_lines=40)
+    result = checkout.run("--project", "my-app", "--max-lines", "40")
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan(project="my-app", max_lines=40)
     parsed = consumers(audit, backlog)
     assert len(parsed) == 3
     assert "dashboard_ui.py" in backlog and "surface_baseline.json" in backlog
@@ -123,23 +129,29 @@ def test_real_laf_and_aurora_all_languages(tmp_path, consumers):
         assert item["total_bytes"] <= 75000
 
 
-def test_real_laf_limits_unique_ids_and_top(tmp_path, consumers):
+def test_real_laf_limits_unique_ids_and_top(checkout, consumers):
     for i in range(156):
-        make_js(tmp_path / f"level{i}")
-    audit, backlog = scan(tmp_path, max_lines=40, top=160)
+        make_js(checkout.root / f"level{i}")
+    result = checkout.run("--max-lines", "40", "--top", "160")
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan(max_lines=40, top=160)
     assert len(consumers(audit, backlog)) == 150
     assert len(backlog.encode()) <= 256 * 1024
-    audit, backlog = scan(tmp_path, max_lines=40, top=3)
+    result = checkout.run("--max-lines", "40", "--top", "3")
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan(max_lines=40, top=3)
     assert len(consumers(audit, backlog)) == 3
 
 
-def test_unsafe_names_never_in_backlog_and_no_literal_leaks(tmp_path, consumers):
+def test_unsafe_names_never_in_backlog_and_no_literal_leaks(checkout, consumers):
     for name in ("tmp", "home", "a-", "unsafe path", "data@bad", "one\n- Status"):
-        make_js(tmp_path / name)
-    make_js(tmp_path, "10.0.0.1.js")
-    good = tmp_path / "valid.mjs"
+        make_js(checkout.root / name)
+    make_js(checkout.root, "10.0.0.1.js")
+    good = checkout.root / "valid.mjs"
     good.write_text("export function draw() {\n" + '  $("/tmp/name").hidden = true;\n' * 40 + "}\n")
-    audit, backlog = scan(tmp_path, max_lines=40)
+    result = checkout.run("--max-lines", "40")
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan(max_lines=40)
     parsed = consumers(audit, backlog)
     assert len(parsed) == 1 and "valid.mjs" in backlog
     assert "/tmp" not in backlog and "game.js" not in backlog
@@ -165,23 +177,34 @@ def test_unsafe_names_never_in_backlog_and_no_literal_leaks(tmp_path, consumers)
         "xxx\n### bad",
     ],
 )
-def test_private_or_noncanonical_atoms_rejected(value):
+def test_private_or_noncanonical_atoms_rejected(checkout, value):
+    result = checkout.run("--project", value)
+    assert "expected a public lowercase project id" in result.stderr
+    assert result.returncode == 2
+    assert not checkout.out.exists()
+
+    from helios import cards
+
     assert not cards.safe(value)
 
 
-def test_multiple_candidates_one_source_yields_only_one_card(tmp_path):
-    make_js(tmp_path)
-    path = tmp_path / "game.js"
+def test_multiple_candidates_one_source_yields_only_one_card(checkout):
+    make_js(checkout.root)
+    path = checkout.root / "game.js"
     with path.open("a") as f:
         f.write("function another() {\n" + "  letOne();\n" * 51 + "}\nanother();\n")
-    audit, backlog = scan(tmp_path, max_lines=40)
+    result = checkout.run("--max-lines", "40")
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan(max_lines=40)
     assert len(audit["files"][0]["seams"]) >= 2
     assert len(audit["cards"]) == 1
     assert ("another" in backlog) != ("applyBonus" in backlog)
 
 
-def test_excessive_fields_are_withheld_instead_of_truncated(tmp_path):
-    (tmp_path / "huge.py").write_text("def " + ("a" * 2500) + "():\n" + "    pass\n" * 41)
-    audit, backlog = scan(tmp_path, max_lines=40)
+def test_excessive_fields_are_withheld_instead_of_truncated(checkout):
+    (checkout.root / "huge.py").write_text("def " + ("a" * 2500) + "():\n" + "    pass\n" * 41)
+    result = checkout.run("--max-lines", "40")
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan(max_lines=40)
     assert "oversized card fields" in audit["files"][0]["withheld"]
     assert not backlog

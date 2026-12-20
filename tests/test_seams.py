@@ -1,25 +1,15 @@
-from pathlib import Path
-
 import pytest
-
-from helios import godot, javascript, python
-from helios.scan import scan
-from helios.seams import ranked
 
 
 def padded(name, final, lines=22):
     return f"def {name}():\n" + "    # café\n" * (lines - 2) + f"    {final}\n"
 
 
-def cuts(text, reader=python):
-    return ranked(reader.analyze(text), text.encode())[1]
-
-
 def names(seam):
     return [m["name"] for m in seam["members"]]
 
 
-def test_pure_pair_outranks_shared_state_and_accounts_for_incoming_edges():
+def test_pure_pair_outranks_shared_state_and_accounts_for_incoming_edges(checkout):
     text = (
         "X = Y = Z = 0\n"
         + padded("_one", "return _two()")
@@ -28,7 +18,9 @@ def test_pure_pair_outranks_shared_state_and_accounts_for_incoming_edges():
         + padded("_use", "return X + Y + Z")
         + "def run(): return _one() + _busy()\n"
     )
-    choices = cuts(text)
+    run = checkout.source("sample.py", text)
+    assert run.returncode == 0, run.stderr
+    choices = checkout.ranked()[1]
     clean = choices[0]
     busy = next(s for s in choices if names(s) == ["_busy", "_use"])
     assert names(clean) == ["_one", "_two"]
@@ -40,13 +32,15 @@ def test_pure_pair_outranks_shared_state_and_accounts_for_incoming_edges():
     assert busy["boundary_count"] == 4
 
 
-def test_noncontiguous_ranges_are_exact_even_with_crlf_and_utf8():
+def test_noncontiguous_ranges_are_exact_even_with_crlf_and_utf8(checkout):
     a = padded("_update", "global counter\n    counter += _compute()")
     b = padded("_compute", "return _outside()")
     text = (
         "counter = 0\n" + a + "\ndef _outside(): return 1\n\n" + b + "register(_update)\n"
     ).replace("\n", "\r\n")
-    best = next(s for s in cuts(text) if names(s) == ["_update", "_compute"])
+    run = checkout.source("sample.py", text)
+    assert run.returncode == 0, run.stderr
+    best = next(s for s in checkout.ranked()[1] if names(s) == ["_update", "_compute"])
     assert best["lines"] == 45
     assert best["bytes"] == len((a + b).replace("\n", "\r\n").encode())
     assert best["members"] == [
@@ -64,7 +58,7 @@ def test_noncontiguous_ranges_are_exact_even_with_crlf_and_utf8():
     }
 
 
-def test_intact_class_and_method_alternative_have_different_interfaces():
+def test_intact_class_and_method_alternative_have_different_interfaces(checkout):
     src = (
         "GLOBAL = 1\nclass Bag:\n    def fill(self):\n"
         + "        self.x = GLOBAL\n" * 21
@@ -72,7 +66,9 @@ def test_intact_class_and_method_alternative_have_different_interfaces():
         + "        self.x += 1\n" * 20
         + "b=Bag()\n"
     )
-    seams = cuts(src)
+    run = checkout.source("sample.py", src)
+    assert run.returncode == 0, run.stderr
+    seams = checkout.ranked()[1]
     by_name = {tuple(names(s)): s for s in seams}
     whole = by_name["Bag",]
     assert whole["dependencies"]["reads"] == ["GLOBAL"]
@@ -83,83 +79,101 @@ def test_intact_class_and_method_alternative_have_different_interfaces():
     assert methods["dependencies"]["calls"] == []
 
 
-def test_shared_private_field_is_a_graph_edge():
+def test_shared_private_field_is_a_graph_edge(checkout):
     src = (
         "class C:\n    def load(self):\n"
         + "        self._x=0\n" * 20
         + "    def store(self):\n"
         + "        print(self._x)\n" * 20
     )
-    graph, seams = ranked(python.analyze(src), src.encode())
+    run = checkout.source("sample.py", src)
+    assert run.returncode == 0, run.stderr
+    graph, seams = checkout.ranked()
     assert graph[0]["state"] == ["self._x"]
     assert any(names(s) == ["C.load", "C.store"] for s in seams)
 
 
 @pytest.mark.parametrize(
-    ("reader", "header", "body", "expected"),
+    ("filename", "header", "body", "expected"),
     [
-        (javascript, "function NAME() {\n", '  $("score");\n', "#score"),
-        (godot, "func NAME():\n", '    get_node("Board/Score")\n', "Board/Score"),
+        ("sample.js", "function NAME() {\n", '  $("score");\n', "#score"),
+        ("sample.gd", "func NAME():\n", '    get_node("Board/Score")\n', "Board/Score"),
     ],
 )
-def test_only_shared_selector_connects_helpers(reader, header, body, expected):
+def test_only_shared_selector_connects_helpers(checkout, filename, header, body, expected):
     text = "".join(
-        header.replace("NAME", name) + body * 20 + ("}\n" if reader == javascript else "")
+        header.replace("NAME", name) + body * 20 + ("}\n" if filename.endswith(".js") else "")
         for name in ["left", "right"]
     )
-    graph, seams = ranked(reader.analyze(text), text.encode())
+    run = checkout.source(filename, text)
+    assert run.returncode == 0, run.stderr
+    graph, seams = checkout.ranked()
     assert graph[0]["selectors"] == [expected]
     assert names(seams[0]) == ["left", "right"]
     assert seams[0]["dependencies"]["selectors"] == [expected]
 
 
-def test_js_closure_moves_with_parent_without_phantom_dependencies():
+def test_js_closure_moves_with_parent_without_phantom_dependencies(checkout):
     text = (
         "const RATE = 3;\nfunction mix(ctx) {\n  function step() {\n"
         + "    ctx.play(RATE);\n" * 36
         + "  }\n  step();\n}\nmix(audio);\n"
     )
-    seam = cuts(text, javascript)[0]
+    run = checkout.source("sample.js", text)
+    assert run.returncode == 0, run.stderr
+    seam = checkout.ranked()[1][0]
     assert names(seam) == ["mix"]
     assert seam["dependencies"]["reads"] == ["RATE"]
     assert seam["dependencies"]["calls"] == []
     assert seam["dependencies"]["incoming"] == [{"from": "<module>", "to": "mix"}]
 
 
-def test_unconnected_neighbors_and_unrelated_shared_imports_are_not_a_seam():
-    assert (
-        cuts("import math\n" + padded("a", "return math.sqrt(1)") + padded("b", "return math.pi"))
-        == []
-    )
+def test_unconnected_neighbors_and_unrelated_shared_imports_are_not_a_seam(checkout):
+    text = "import math\n" + padded("a", "return math.sqrt(1)") + padded("b", "return math.pi")
+    run = checkout.source("sample.py", text)
+    assert run.returncode == 0, run.stderr
+    assert checkout.ranked()[1] == []
 
 
 @pytest.mark.parametrize(("length", "found"), [(39, False), (40, True), (300, True), (301, False)])
-def test_exact_seam_limits(length, found):
-    assert bool(cuts(padded("work", "return 1", length))) == found
+def test_exact_seam_limits(checkout, length, found):
+    run = checkout.source("sample.py", padded("work", "return 1", length))
+    assert run.returncode == 0, run.stderr
+    assert bool(checkout.ranked()[1]) == found
 
 
-def test_cross_file_references_suppress_dead_findings(tmp_path: Path):
-    (tmp_path / "one.py").write_text("def _used(): pass\ndef _lost(): pass\n")
-    (tmp_path / "two.py").write_text("from one import _used\n_used()\n")
-    audit, _ = scan(tmp_path)
+def test_cross_file_references_suppress_dead_findings(checkout):
+    (checkout.root / "one.py").write_text("def _used(): pass\ndef _lost(): pass\n")
+    (checkout.root / "two.py").write_text("from one import _used\n_used()\n")
+    result = checkout.run()
+    assert result.returncode == 0, result.stderr
+    audit, _ = checkout.compare_scan()
     assert audit["files"][0]["dead_helpers"] == [{"name": "_lost", "line": 2}]
 
 
-def test_no_seam_just_for_passing_file_size_threshold(tmp_path):
-    (tmp_path / "data.py").write_text("x = 1\n" * 300)
-    audit, _ = scan(tmp_path)
+def test_no_seam_just_for_passing_file_size_threshold(checkout):
+    (checkout.root / "data.py").write_text("x = 1\n" * 300)
+    result = checkout.run()
+    assert result.returncode == 0, result.stderr
+    audit, _ = checkout.compare_scan()
     assert not audit["files"][0]["oversized"]
-    audit, backlog = scan(tmp_path, max_lines=299)
+    result = checkout.run("--max-lines", "299")
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan(max_lines=299)
     assert audit["files"][0]["oversized"]
     assert audit["files"][0]["seams"] == []
     assert not backlog
 
 
-def test_alert_bytes_and_line_thresholds_are_independent(tmp_path):
-    path = tmp_path / "wide.py"
+def test_alert_bytes_and_line_thresholds_are_independent(checkout):
+    path = checkout.root / "wide.py"
     for size in (40000, 40001):
         path.write_bytes(b"#" * size)
-        row = scan(tmp_path)[0]["files"][0]
+        result = checkout.run()
+        assert result.returncode == 0, result.stderr
+        row = checkout.compare_scan()[0]["files"][0]
         assert row["preload_warning"] == (size > 40000)
         assert not row["over_line_limit"]
-    assert not scan(tmp_path, preload_warn_kb=42)[0]["files"][0]["oversized"]
+    result = checkout.run("--preload-warn-kb", "42")
+    assert result.returncode == 0, result.stderr
+    assert not checkout.compare_scan(preload_warn_kb=42)[0]["files"][0]["oversized"]

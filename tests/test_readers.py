@@ -2,8 +2,6 @@
 
 import pytest
 
-from helios import godot, javascript, python
-
 
 def symbols(result):
     return {s.name: s for s in result.symbols}
@@ -13,8 +11,8 @@ def dead(result):
     return [d["name"] for d in result.dead(result.mentions)]
 
 
-def test_python_bindings_and_calls():
-    result = python.analyze("""\
+def test_python_bindings_and_calls(checkout):
+    source = """\
 from __future__ import annotations
 from .lib import tool as use
 import socket as orphan
@@ -35,7 +33,10 @@ class C:
     def _dead(self): pass
 
 X = C()
-""")
+"""
+    run = checkout.source("sample.py", source)
+    assert run.returncode == 0, run.stderr
+    result = checkout.analysis()
     by = symbols(result)
     assert result.globals >= {"MAX", "count", "C", "X", "_scale", "use", "orphan", "os"}
     assert result.imports == {"os": "os.path", "use": ".lib.tool", "orphan": "socket"}
@@ -51,8 +52,8 @@ X = C()
     assert dead(result) == ["C._dead"]
 
 
-def test_python_callbacks_public_exports_and_reflection():
-    result = python.analyze("""\
+def test_python_callbacks_public_exports_and_reflection(checkout):
+    source = """\
 from dep import Thing as Thing
 import plugin  # noqa: F401
 from dep import Hint
@@ -74,17 +75,22 @@ def api(obj: "Hint"):
     dispatch(_signal)
     getattr(obj, '_reflection')()
     # Calling _dead() here is only a comment.
-""")
+"""
+    run = checkout.source("sample.py", source)
+    assert run.returncode == 0, run.stderr
+    result = checkout.analysis()
     assert result.unused_imports == []
     assert dead(result) == ["_unused", "_dead"]
     assert symbols(result)["_published"].exported
     assert symbols(result)["_decorated"].start == 11
     assert symbols(result)["api"].references == {"_signal"}
+    from helios import python
+
     assert python.analyze("from pkg import A\n", package=True).unused_imports == []
 
 
-def test_python_shadowing_and_closure():
-    result = python.analyze("""\
+def test_python_shadowing_and_closure(checkout):
+    source = """\
 G = 9
 import time
 def local(G):
@@ -94,15 +100,18 @@ def outer(n):
     def inner():
         return G*n
     return inner()
-""")
+"""
+    run = checkout.source("sample.py", source)
+    assert run.returncode == 0, run.stderr
+    result = checkout.analysis()
     by = symbols(result)
     assert set(by) == {"local", "outer"}
     assert by["local"].reads == set()
     assert by["outer"].reads == {"G"}
 
 
-def test_javascript_iife_prototype_and_callbacks():
-    result = javascript.analyze("""\
+def test_javascript_iife_prototype_and_callbacks(checkout):
+    source = """\
 (function () {
     const P = View.prototype;
     let _state = 0;
@@ -119,7 +128,10 @@ def test_javascript_iife_prototype_and_callbacks():
     document.addEventListener('ready', start);
     window.View = View;
 })();
-""")
+"""
+    run = checkout.source("sample.js", source)
+    assert run.returncode == 0, run.stderr
+    result = checkout.analysis()
     by = symbols(result)
     assert dead(result) == ["_dead"]
     assert result.globals >= {"P", "_state"}
@@ -133,7 +145,7 @@ def test_javascript_iife_prototype_and_callbacks():
     assert by["P._show"].reads == {"_state"}
 
 
-def test_js_esm_aliases_classes_and_template_calls():
+def test_js_esm_aliases_classes_and_template_calls(checkout):
     text = """\
 import { color as ink, font } from './palette.mjs';
 export const _public = () => font;
@@ -152,7 +164,9 @@ export default class Painter {
 function _unwired() {}
 const label = "function fake() {}";
 """.replace("TICK", chr(96)).replace("DOLLAR", "$")
-    result = javascript.analyze(text)
+    run = checkout.source("sample.js", text)
+    assert run.returncode == 0, run.stderr
+    result = checkout.analysis()
     by = symbols(result)
     assert result.imports == {"ink": "./palette.mjs", "font": "./palette.mjs"}
     assert result.exports == {"_public", "_other", "Painter"}
@@ -165,8 +179,8 @@ const label = "function fake() {}";
     assert dead(result) == ["Painter._unused", "_unwired"]
 
 
-def test_js_expressions_scopes_and_property_publication():
-    result = javascript.analyze("""\
+def test_js_expressions_scopes_and_property_publication(checkout):
+    source = """\
 (() => {
   const { A, B } = window.Data;
   const f = x => x + A, limit = 3;
@@ -179,7 +193,10 @@ def test_js_expressions_scopes_and_property_publication():
   Foo.prototype.go = function() { return this.done(); };
   Foo.prototype.done = function() { return limit; };
 })();
-""")
+"""
+    run = checkout.source("sample.js", source)
+    assert run.returncode == 0, run.stderr
+    result = checkout.analysis()
     by = symbols(result)
     assert by["build.step"].reads == {"seq", "ctx", "B"}
     assert by["build.step"].writes == {"seq"}
@@ -189,7 +206,7 @@ def test_js_expressions_scopes_and_property_publication():
     assert dead(result) == []
 
 
-def test_js_robust_delimiters_regex_literals_and_nested_templates():
+def test_js_robust_delimiters_regex_literals_and_nested_templates(checkout):
     source = r"""\
 function outer() {
   const fake = "}"; // function no() {}
@@ -198,13 +215,15 @@ function outer() {
 }
 function real(s) { return s; }
 """.replace("TICK", chr(96)).replace("DOLLAR", "$")
-    by = symbols(javascript.analyze(source))
+    run = checkout.source("sample.js", source)
+    assert run.returncode == 0, run.stderr
+    by = symbols(checkout.analysis())
     assert set(by) == {"outer", "real"}
     assert by["outer"].calls == {"real"}
 
 
-def test_godot_declarations_nodes_and_edges():
-    result = godot.analyze("""\
+def test_godot_declarations_nodes_and_edges(checkout):
+    source = """\
 extends Node2D
 class_name Orchard
 signal ripe(count: int)
@@ -231,7 +250,10 @@ func _grow():
     get_node_or_null("Hud/Title")
     self._changed(_n)
 func _missing(): pass
-""")
+"""
+    run = checkout.source("sample.gd", source)
+    assert run.returncode == 0, run.stderr
+    result = checkout.analysis()
     by = symbols(result)
     assert result.class_name == "Orchard"
     assert result.signals == {"ripe"}
@@ -270,13 +292,16 @@ func _missing(): pass
         "public",
     ],
 )
-def test_godot_never_propose_lifecycle_or_public_as_dead(name):
-    result = godot.analyze(f"func {name}(): pass\nfunc _lost(): pass\n")
+def test_godot_never_propose_lifecycle_or_public_as_dead(checkout, name):
+    source = f"func {name}(): pass\nfunc _lost(): pass\n"
+    run = checkout.source("sample.gd", source)
+    assert run.returncode == 0, run.stderr
+    result = checkout.analysis()
     assert dead(result) == ["_lost"]
 
 
-def test_godot_strings_and_dynamic_signal_registration():
-    result = godot.analyze('''\
+def test_godot_strings_and_dynamic_signal_registration(checkout):
+    source = '''\
 func _ready():
     call_deferred("_later")
     var msg = """text
@@ -284,38 +309,47 @@ func _bogus():
     pass"""
 func _later(): pass
 func _lost(): pass
-''')
+'''
+    run = checkout.source("sample.gd", source)
+    assert run.returncode == 0, run.stderr
+    result = checkout.analysis()
     assert set(symbols(result)) == {"_ready", "_later", "_lost"}
     assert dead(result) == ["_lost"]
 
 
-def test_python_mutation_of_container_is_a_write():
-    result = python.analyze("""\
+def test_python_mutation_of_container_is_a_write(checkout):
+    source = """\
 data={}
 class Meter:
     def update(self):
         data["total"]=1
         self.events.append(42)
         self.counts["key"]+=1
-""")
+"""
+    run = checkout.source("sample.py", source)
+    assert run.returncode == 0, run.stderr
+    result = checkout.analysis()
     symbol = symbols(result)["Meter.update"]
     assert symbol.reads == symbol.writes == {"data", "self.events", "self.counts"}
 
 
-def test_js_explicit_prototype_calls_and_exported_object_methods():
-    result = javascript.analyze("""\
+def test_js_explicit_prototype_calls_and_exported_object_methods(checkout):
+    source = """\
 Foo.prototype.handle = function() {};
 export const api = { _forward() { Foo.prototype.handle(); } };
 window.Tools = { _reset() { window._total = 0; } };
-""")
+"""
+    run = checkout.source("sample.js", source)
+    assert run.returncode == 0, run.stderr
+    result = checkout.analysis()
     by = symbols(result)
     assert by["api._forward"].calls == {"Foo.prototype.handle"}
     assert by["Tools._reset"].writes == {"window._total"}
     assert dead(result) == []
 
 
-def test_godot_rpc_annotations_and_inline_resources():
-    result = godot.analyze("""\
+def test_godot_rpc_annotations_and_inline_resources(checkout):
+    source = """\
 @onready
 var panel = $Root/Panel
 const LIMIT = 4
@@ -323,7 +357,10 @@ const LIMIT = 4
 func _receive():
     preload("res://props.gd").new()
     panel.show()
-""")
+"""
+    run = checkout.source("sample.gd", source)
+    assert run.returncode == 0, run.stderr
+    result = checkout.analysis()
     assert result.onready == result.variables == {"panel"}
     assert result.constants == {"LIMIT"}
     assert symbols(result)["_receive"].resources == {"res://props.gd"}
