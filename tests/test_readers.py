@@ -1,0 +1,331 @@
+"""Structural regression fixtures. No target code gets evaluated."""
+
+import pytest
+
+from helios import godot, javascript, python
+
+
+def symbols(result):
+    return {s.name: s for s in result.symbols}
+
+
+def dead(result):
+    return [d["name"] for d in result.dead(result.mentions)]
+
+
+def test_python_bindings_and_calls():
+    result = python.analyze("""\
+from __future__ import annotations
+from .lib import tool as use
+import socket as orphan
+import os.path
+MAX = 12
+count: int = 0
+def _scale(n):
+    return use(n) * MAX
+
+class C:
+    async def run(s, value):
+        global count
+        count += 1
+        s._flag = True
+        return s._format(_scale(value))
+    def _format(self, n):
+        return os.path.join(str(self._flag), str(n))
+    def _dead(self): pass
+
+X = C()
+""")
+    by = symbols(result)
+    assert result.globals >= {"MAX", "count", "C", "X", "_scale", "use", "orphan", "os"}
+    assert result.imports == {"os": "os.path", "use": ".lib.tool", "orphan": "socket"}
+    assert result.unused_imports == [{"name": "orphan", "line": 3}]
+    assert by["C"].kind == "class"
+    assert (by["C.run"].start, by["C.run"].end) == (11, 15)
+    assert by["C.run"].calls == {"C._format", "_scale"}
+    assert by["C.run"].writes == {"count", "self._flag"}
+    assert by["C.run"].reads == {"count"}
+    assert by["C._format"].reads == {"os", "self._flag"}
+    assert by["_scale"].reads == {"MAX", "use"}
+    assert result.module.calls == {"C"}
+    assert dead(result) == ["C._dead"]
+
+
+def test_python_callbacks_public_exports_and_reflection():
+    result = python.analyze("""\
+from dep import Thing as Thing
+import plugin  # noqa: F401
+from dep import Hint
+from more import X
+__all__ = ['_published','X']
+def _published(): pass
+def public(): pass
+def test_it(): pass
+def do_GET(): pass
+def __init__(): pass
+@register
+def _decorated(): pass
+def _signal(): pass
+def _reflection(): pass
+def _unused(): pass
+def _dead(): pass
+def _recursive(): _recursive()
+def api(obj: "Hint"):
+    dispatch(_signal)
+    getattr(obj, '_reflection')()
+    # Calling _dead() here is only a comment.
+""")
+    assert result.unused_imports == []
+    assert dead(result) == ["_unused", "_dead"]
+    assert symbols(result)["_published"].exported
+    assert symbols(result)["_decorated"].start == 11
+    assert symbols(result)["api"].references == {"_signal"}
+    assert python.analyze("from pkg import A\n", package=True).unused_imports == []
+
+
+def test_python_shadowing_and_closure():
+    result = python.analyze("""\
+G = 9
+import time
+def local(G):
+    time = 3
+    return G*time
+def outer(n):
+    def inner():
+        return G*n
+    return inner()
+""")
+    by = symbols(result)
+    assert set(by) == {"local", "outer"}
+    assert by["local"].reads == set()
+    assert by["outer"].reads == {"G"}
+
+
+def test_javascript_iife_prototype_and_callbacks():
+    result = javascript.analyze("""\
+(function () {
+    const P = View.prototype;
+    let _state = 0;
+    function _dead() { /* } */ }
+    function _used() { return /[{}]/.test('('); }
+    const start = () => P.draw();
+    P.draw = function () {
+        _state++;
+        this._show();
+        $("meter").hidden = !_used();
+    };
+    P._show = function () { this.open = true; return _state; };
+    P.onOpen = function () {};
+    document.addEventListener('ready', start);
+    window.View = View;
+})();
+""")
+    by = symbols(result)
+    assert dead(result) == ["_dead"]
+    assert result.globals >= {"P", "_state"}
+    assert by["start"].calls == {"P.draw"}
+    draw = by["P.draw"]
+    assert (draw.start, draw.end) == (7, 11)
+    assert draw.calls == {"P._show", "_used"}
+    assert draw.selectors == {"#meter"}
+    assert "_state" in draw.reads & draw.writes
+    assert by["P._show"].writes == {"this.open"}
+    assert by["P._show"].reads == {"_state"}
+
+
+def test_js_esm_aliases_classes_and_template_calls():
+    text = """\
+import { color as ink, font } from './palette.mjs';
+export const _public = () => font;
+const _other = x => ink(x);
+export { _other as paint };
+export default class Painter {
+  constructor() { this.data = {}; }
+  async draw() {
+     const call = () => this.#shade();
+     this.data.count += 1;
+     return TICKValue DOLLAR{call()}DOLLAR{this.#shade()}TICK;
+  }
+  #shade() { return document.querySelector('#chip'); }
+  _unused() {}
+}
+function _unwired() {}
+const label = "function fake() {}";
+""".replace("TICK", chr(96)).replace("DOLLAR", "$")
+    result = javascript.analyze(text)
+    by = symbols(result)
+    assert result.imports == {"ink": "./palette.mjs", "font": "./palette.mjs"}
+    assert result.exports == {"_public", "_other", "Painter"}
+    assert by["_other"].reads == {"ink"}
+    assert by["Painter.draw"].calls == {"Painter.draw.call", "Painter.#shade"}
+    assert by["Painter.draw.call"].calls == {"Painter.#shade"}
+    assert by["Painter.#shade"].selectors == {"#chip"}
+    assert "this.data.count" in by["Painter.draw"].writes
+    assert "fake" not in by
+    assert dead(result) == ["Painter._unused", "_unwired"]
+
+
+def test_js_expressions_scopes_and_property_publication():
+    result = javascript.analyze("""\
+(() => {
+  const { A, B } = window.Data;
+  const f = x => x + A, limit = 3;
+  function build(ctx) {
+    let seq = 0;
+    function step() { seq++; return ctx.play(f(B)); }
+    return {step};
+  }
+  window._run = function () { return build(); };
+  Foo.prototype.go = function() { return this.done(); };
+  Foo.prototype.done = function() { return limit; };
+})();
+""")
+    by = symbols(result)
+    assert by["build.step"].reads == {"seq", "ctx", "B"}
+    assert by["build.step"].writes == {"seq"}
+    assert by["build.step"].calls == {"f"}
+    assert by["Foo.prototype.go"].calls == {"Foo.prototype.done"}
+    assert by["window._run"].exported
+    assert dead(result) == []
+
+
+def test_js_robust_delimiters_regex_literals_and_nested_templates():
+    source = r"""\
+function outer() {
+  const fake = "}"; // function no() {}
+  const pattern = /a\/[(){}]b/;
+  return TICK}} DOLLAR{ TICKDOLLAR{ real('}') }TICK }TICK;
+}
+function real(s) { return s; }
+""".replace("TICK", chr(96)).replace("DOLLAR", "$")
+    by = symbols(javascript.analyze(source))
+    assert set(by) == {"outer", "real"}
+    assert by["outer"].calls == {"real"}
+
+
+def test_godot_declarations_nodes_and_edges():
+    result = godot.analyze("""\
+extends Node2D
+class_name Orchard
+signal ripe(count: int)
+const Tool := preload("res://tool.gd")
+@export var limit: int = 5
+@onready var tag: Label = $Hud/Title
+@onready var buttons = {
+    "go": $"Controls/Go",
+    "up": %Up
+}
+var _n := 0
+func _ready():
+    ripe.connect(_changed)
+    _grow()
+
+func _changed(count: int):
+    tag.text = str(count) # ignore _missing()
+    buttons.go.show()
+static func _calc(x):
+    return x + 1
+func _grow():
+    _n = _calc(_n) % limit
+    ripe.emit(_n)
+    get_node_or_null("Hud/Title")
+    self._changed(_n)
+func _missing(): pass
+""")
+    by = symbols(result)
+    assert result.class_name == "Orchard"
+    assert result.signals == {"ripe"}
+    assert result.globals == {"Tool", "tag", "buttons", "_n", "limit", "ripe"}
+    assert result.preloads == {"res://tool.gd"}
+    assert result.nodes == {"tag": ["Hud/Title"], "buttons": ["%Up", "Controls/Go"]}
+    assert by["_changed"].selectors == {"Hud/Title", "Controls/Go", "%Up"}
+    assert by["_changed"].writes == {"tag.text"}
+    assert by["_grow"].selectors == {"Hud/Title"}
+    assert by["_grow"].calls == {"_calc", "_changed"}
+    assert by["_grow"].writes == {"_n"}
+    assert by["_grow"].reads == {"limit", "ripe", "_n"}
+    assert by["_ready"].references == {"_changed"}
+    assert by["_ready"].end == 14
+    assert dead(result) == ["_missing"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "_ready",
+        "_process",
+        "_physics_process",
+        "_unhandled_input",
+        "_input",
+        "_enter_tree",
+        "_exit_tree",
+        "_draw",
+        "_notification",
+        "_gui_input",
+        "_initialize",
+        "_on_button_pressed",
+        "_get_configuration_warnings",
+        "_init",
+        "test_score",
+        "public",
+    ],
+)
+def test_godot_never_propose_lifecycle_or_public_as_dead(name):
+    result = godot.analyze(f"func {name}(): pass\nfunc _lost(): pass\n")
+    assert dead(result) == ["_lost"]
+
+
+def test_godot_strings_and_dynamic_signal_registration():
+    result = godot.analyze('''\
+func _ready():
+    call_deferred("_later")
+    var msg = """text
+func _bogus():
+    pass"""
+func _later(): pass
+func _lost(): pass
+''')
+    assert set(symbols(result)) == {"_ready", "_later", "_lost"}
+    assert dead(result) == ["_lost"]
+
+
+def test_python_mutation_of_container_is_a_write():
+    result = python.analyze("""\
+data={}
+class Meter:
+    def update(self):
+        data["total"]=1
+        self.events.append(42)
+        self.counts["key"]+=1
+""")
+    symbol = symbols(result)["Meter.update"]
+    assert symbol.reads == symbol.writes == {"data", "self.events", "self.counts"}
+
+
+def test_js_explicit_prototype_calls_and_exported_object_methods():
+    result = javascript.analyze("""\
+Foo.prototype.handle = function() {};
+export const api = { _forward() { Foo.prototype.handle(); } };
+window.Tools = { _reset() { window._total = 0; } };
+""")
+    by = symbols(result)
+    assert by["api._forward"].calls == {"Foo.prototype.handle"}
+    assert by["Tools._reset"].writes == {"window._total"}
+    assert dead(result) == []
+
+
+def test_godot_rpc_annotations_and_inline_resources():
+    result = godot.analyze("""\
+@onready
+var panel = $Root/Panel
+const LIMIT = 4
+@rpc("any_peer")
+func _receive():
+    preload("res://props.gd").new()
+    panel.show()
+""")
+    assert result.onready == result.variables == {"panel"}
+    assert result.constants == {"LIMIT"}
+    assert symbols(result)["_receive"].resources == {"res://props.gd"}
+    assert symbols(result)["_receive"].callback
+    assert dead(result) == []
