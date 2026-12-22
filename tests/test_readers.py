@@ -362,6 +362,61 @@ def test_missing_template_terminator_after_interpolation(checkout):
     assert checkout.audit["files"] == []
 
 
+def test_template_text_suppresses_dead_hints_without_becoming_code(checkout):
+    source = """\
+function _before() {}
+function _middle() {}
+function _after() {}
+function _lost() {}
+const render = id => document.querySelector(`_before${id}_middle()${id}_after`);
+"""
+    run = checkout.source("render.js", source)
+    assert run.returncode == 0, run.stderr
+    facts = checkout.analysis()
+    assert dead(facts) == ["_lost"]
+    render = symbols(facts)["render"]
+    assert not render.calls and not render.references and not render.selectors
+
+
+def test_regex_brace_does_not_hide_a_template_call(checkout):
+    source = """\
+function _format() {}
+const label = text => `${/[}]/.test(text) && _format()}`;
+"""
+    run = checkout.source("label.js", source)
+    assert run.returncode == 0, run.stderr
+    facts = checkout.analysis()
+    assert symbols(facts)["label"].calls == {"_format"}
+    assert not dead(facts)
+
+
+@pytest.mark.parametrize("filename", ["mask.js", "mask.gd"])
+def test_compound_assignments_reach_the_split_card(checkout, filename):
+    operators = ["&=", "|=", "^=", "<<=", ">>=", "**="]
+    js = filename.endswith(".js")
+    if js:
+        operators.append(">>>=")
+    names = [f"bits{i}" for i in range(len(operators))]
+    decl = "let" if js else "var"
+    source = "".join(f"{decl} {name} = 0;\n" for name in [*names, "mask"])
+    source += "function update() {\n" if js else "func update():\n"
+    for name, op in zip(names, operators, strict=True):
+        source += f"    {name} {op} mask;\n"
+    source += "\n" * 33 + "    return mask >= 1;\n"
+    if js:
+        source += "}\n"
+    run = checkout.source(filename, source)
+    assert run.returncode == 0, run.stderr
+    update = symbols(checkout.analysis())["update"]
+    assert update.reads == {*names, "mask"}
+    assert update.writes == set(names)
+    [cut] = checkout.audit["files"][0]["seams"]
+    assert cut["dependencies"]["writes"] == names
+    assert cut["score"] == 100 + cut["lines"] // 8 - 6 * (len(names) + 1) - 3 * len(names)
+    card = (checkout.out / "proposed_split_cards.md").read_text()
+    assert f"Preserve writes to {', '.join(names)}." in card
+
+
 def test_godot_declarations_nodes_and_edges(checkout):
     source = """\
 extends Node2D

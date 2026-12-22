@@ -4,13 +4,14 @@ import re
 from dataclasses import dataclass
 
 WORD = re.compile(r"[a-zA-Z_$#][\w$]*")
+ASSIGN = set("= := += -= *= /= %= **= ++ -- &&= ||= ??= &= |= ^= <<= >>= >>>=".split())
+ASSIGN_PATTERN = "|".join(re.escape(op) for op in sorted(ASSIGN, key=lambda op: (-len(op), op)))
 TOKEN = re.compile(
     r"\s+|[a-zA-Z_$#][\w$]*|\d+(?:\.\d+)?|=>|\?\.|\.\.\.|[<>!=]==?|"
-    r"\+\+|--|[-+*/%&|^:]=|\?\?=|&&=|\|\|=|.",
+    rf"{ASSIGN_PATTERN}|.",
     re.S,
 )
 REGEX = re.compile(r"/(?:\\[^\n]|\[(?:\\.|[^\]\\\n])*\]|[^/\n\\[])+/[a-z]*")
-ASSIGN = {"=", ":=", "-=", "+=", "*=", "/=", "%=", "++", "--", "&&=", "||=", "??="}
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,6 +19,7 @@ class Token:
     value: str
     line: int
     column: int
+    template_text: str = ""
 
     @property
     def end_line(self):
@@ -90,6 +92,7 @@ def lex(text: str, *, godot=False) -> list[Token]:
                 "",
                 "(",
                 "[",
+                "{",
                 "=",
                 ",",
                 ":",
@@ -125,7 +128,10 @@ def lex(text: str, *, godot=False) -> list[Token]:
         else:
             col += j - i
         if marker:
-            result.append(Token(marker, line, col - 1))
+            # Keep names in the text between expressions for dead-helper checks.
+            # Fragments are neither executable code nor complete literal selectors.
+            fragment = part[:-2] if marker == "{" else part[:-1]
+            result.append(Token(marker, line, col - 1, fragment))
         i = j
     if resume:
         raise ValueError("unterminated string")
@@ -154,5 +160,5 @@ def mentions(tokens):
     for token in tokens:
         if WORD.fullmatch(token.value):
             yield token.value
-        elif token.literal:
-            yield from re.findall(r"[a-zA-Z_$#][\w$]*", token.literal)
+        elif text := token.literal or token.template_text:
+            yield from re.findall(r"[a-zA-Z_$#][\w$]*", text)
