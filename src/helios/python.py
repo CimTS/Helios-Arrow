@@ -11,10 +11,12 @@ DEFINITIONS = (*FUNCTIONS, ast.ClassDef)
 CALLBACKS = {"setUp", "tearDown", "setup", "handle", "finish", "log_message", "main"}
 
 
-def _bound(node):
+def _bound(node, declared_globals=None):
     """Bindings in this scope, without descending into nested definitions."""
     if isinstance(node, DEFINITIONS):
         yield node.name
+    elif isinstance(node, ast.Global) and declared_globals is not None:
+        declared_globals.update(node.names)
     elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
         yield node.id
     elif isinstance(node, ast.Import | ast.ImportFrom):
@@ -24,17 +26,17 @@ def _bound(node):
         if isinstance(node, ast.ExceptHandler) and node.name:
             yield node.name
         for child in ast.iter_child_nodes(node):
-            yield from _bound(child)
+            yield from _bound(child, declared_globals)
 
 
-def _locals(node):
-    names = {arg.arg for arg in ast.walk(node.args) if isinstance(arg, ast.arg)}
+def _locals(node, enclosing):
+    # Nonlocal bindings stay inside the enclosing definition. Only a global
+    # statement in this function can override a name inherited from its parent.
+    names = enclosing.union(arg.arg for arg in ast.walk(node.args) if isinstance(arg, ast.arg))
+    declared_globals = set()
     for part in node.body:
-        names.update(_bound(part))
-    for part in ast.walk(node):
-        if isinstance(part, ast.Global | ast.Nonlocal):
-            names.difference_update(part.names)
-    return names
+        names.update(_bound(part, declared_globals))
+    return names - declared_globals
 
 
 class _Usage(ast.NodeVisitor):
@@ -121,7 +123,7 @@ class _Usage(ast.NodeVisitor):
             if part:
                 self.visit(part)
         previous = self.locals
-        self.locals = previous | _locals(node)
+        self.locals = _locals(node, previous)
         for child in node.body:
             self.visit(child)
         self.locals = previous
@@ -157,6 +159,8 @@ def analyze(text: str, *, package=False) -> Analysis:
                 loads.add(node.id)
         elif isinstance(node, ast.Attribute):
             result.mentions[node.attr] += 1
+        elif isinstance(node, ast.Global):
+            result.globals.update(node.names)
         elif isinstance(node, DEFINITIONS):
             result.mentions[node.name] += 1
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):

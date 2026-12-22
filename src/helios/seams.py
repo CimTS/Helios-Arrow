@@ -108,6 +108,19 @@ def _edges(units, analysis):
         }
 
 
+def _whole_lines(units, symbols):
+    """A JS cut must own every declaration and closing brace on its boundary lines."""
+    endpoints = defaultdict(set)
+    for s in symbols:
+        endpoints[s.start].add(s.name)
+        endpoints[s.end].add(s.name)
+    return {
+        name: u
+        for name, u in units.items()
+        if endpoints[u.root.start] <= u.names and endpoints[u.root.end] <= u.names
+    }
+
+
 def _clusters(units, edges):
     """Maximum-weight forest with a line cap. Keep intermediate cuts as candidates."""
     groups = {}
@@ -209,6 +222,9 @@ def ranked(analysis: Analysis, raw: bytes):
     for s in [analysis.module, *analysis.symbols]:
         for name in s.calls | s.references:
             incoming[name].add(s.name)
+    # Indentation-based classes can safely end on the last line of their last method.
+    if analysis.language == "javascript":
+        units = _whole_lines(units, analysis.symbols)
     seams = [
         _cut(group, units, weights, incoming, offsets)
         for group in dict.fromkeys(_clusters(units, edges))

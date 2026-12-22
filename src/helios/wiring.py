@@ -3,6 +3,7 @@
 import re
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
+from urllib.parse import urljoin
 
 from .files import read
 
@@ -13,14 +14,20 @@ ALL_SCRIPTS = {"*.js", "**/*.js", "*.mjs", "**/*.mjs"}
 
 
 class Scripts(HTMLParser):
-    def __init__(self):
+    def __init__(self, page):
         super().__init__()
+        self.page = "/" + page
         self.scripts = {}
 
     def handle_starttag(self, tag, attrs):
         if tag == "script":
-            src = (dict(attrs).get("src") or "").split("?")[0].split("#")[0]
-            self.scripts[src.removeprefix("./")] = self.getpos()[0]
+            src = (dict(attrs).get("src") or "").strip().split("?")[0].split("#")[0]
+            try:
+                # Resolve local references against the page. Remote URLs retain their host.
+                path = urljoin(self.page, src)
+            except ValueError:
+                return  # Malformed URL in an unrelated script tag.
+            self.scripts[path] = self.getpos()[0]
 
 
 def _tokens(text):
@@ -67,17 +74,16 @@ def plan(path, language, available):
             str(source.with_name(n)) for n in ("index.html", "sw.js", "version.js")
         )
         if html in available:
-            scripts = Scripts()
+            scripts = Scripts(html)
             scripts.feed(read(available[html]).decode("utf-8", "replace"))
-            if source.name in scripts.scripts and include(html):
-                line = scripts.scripts[source.name]
+            if (line := scripts.scripts.get("/" + path)) and include(html):
                 notes.append(
                     f"Preserve index.html script order at line {line}. Load the new dependency before its consumer."
                 )
                 verify.append("Check startup in script order.")
-        if sw in available and path != sw:
+        if sw in available:
             worker = read(available[sw]).decode("utf-8", "replace")
-            if _referenced(worker, path, source.name):
+            if path == sw or _referenced(worker, path, source.name):
                 include(sw)
                 version_hit = _referenced(worker, version, "version.js")
                 build = " and version.js" if version_hit and include(version) else ""
@@ -85,7 +91,7 @@ def plan(path, language, available):
                 verify.append("Check a fresh install and offline reload.")
         notes.append("Retain exports, receiver binding and initialization order.")
     elif language == "python":
-        if "dashboard" in source.parts:
+        if "dashboard" in source.parts or source.name == "dashboard_ui.py":
             for name in sorted(available):
                 candidate = PurePosixPath(name)
                 if (

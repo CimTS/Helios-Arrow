@@ -110,6 +110,47 @@ def outer(n):
     assert by["outer"].reads == {"G"}
 
 
+def test_python_globals_bound_inside_functions_reach_the_card(checkout):
+    source = (
+        "def initialize(enabled):\n    if enabled:\n        global QUEUE\n        QUEUE = []\n"
+        "def shadow(QUEUE):\n    return QUEUE\n"
+        "def collect():\n" + "    QUEUE.append(1)\n" * 39
+    )
+    result = checkout.source("jobs.py", source)
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan(max_lines=1)
+    [row] = audit["files"]
+    init, shadow, collect = row["symbols"]
+    assert init["writes"] == ["QUEUE"]
+    assert shadow["reads"] == []
+    assert collect["reads"] == collect["writes"] == ["QUEUE"]
+    assert row["seams"][0]["boundary_count"] == 1
+    assert "Preserve writes to QUEUE." in backlog
+
+
+def test_python_declarations_apply_only_to_their_own_function(checkout):
+    source = """\
+counter = 0
+def outer():
+    counter = 1
+    def inner():
+        nonlocal counter
+        counter += 1
+    return inner
+def reset(counter):
+    def inner():
+        global counter
+        counter = 0
+    return counter, inner
+"""
+    result = checkout.source("scope.py", source)
+    assert result.returncode == 0, result.stderr
+    by = symbols(checkout.analysis())
+    assert by["outer"].reads == by["outer"].writes == set()
+    assert by["reset"].reads == set()
+    assert by["reset"].writes == {"counter"}
+
+
 def test_javascript_iife_prototype_and_callbacks(checkout):
     source = """\
 (function () {
@@ -179,6 +220,50 @@ const label = "function fake() {}";
     assert dead(result) == ["Painter._unused", "_unwired"]
 
 
+def test_js_exported_generators_are_public(checkout):
+    source = """\
+export function* events() { yield 1; }
+export default async function* _stream() { yield 2; }
+export * from './more.js';
+function* _unused() {}
+"""
+    result = checkout.source("app.js", source)
+    assert result.returncode == 0, result.stderr
+    facts = checkout.analysis()
+    assert facts.exports == {"events", "_stream"}
+    assert dead(facts) == ["_unused"]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "import('./page.js');",
+        "const flag = window.export && true;",
+        "const name = window?.import.name;",
+        "const config = {import: true};",
+        "class Config { import = 1; }",
+        "class Config { export; }",
+        "class Config { export }",
+    ],
+)
+def test_js_non_module_use_of_keywords_keeps_script_globals_public(checkout, statement):
+    result = checkout.source(
+        "app.js", f"function expose() {{}}\n{statement}\nfunction _lost() {{}}"
+    )
+    assert result.returncode == 0, result.stderr
+    facts = checkout.analysis()
+    assert not facts.exports and not facts.imports
+    assert dead(facts) == ["_lost"]
+
+
+@pytest.mark.parametrize("statement", ["import './page.js';", "const url = import.meta.url;"])
+def test_js_static_modules_keep_unreferenced_functions_local(checkout, statement):
+    result = checkout.source("app.js", f"function unused() {{}}\n{statement}")
+    assert result.returncode == 0, result.stderr
+    facts = checkout.analysis()
+    assert dead(facts) == ["unused"]
+
+
 def test_js_expressions_scopes_and_property_publication(checkout):
     source = """\
 (() => {
@@ -220,6 +305,61 @@ function real(s) { return s; }
     by = symbols(checkout.analysis())
     assert set(by) == {"outer", "real"}
     assert by["outer"].calls == {"real"}
+
+
+@pytest.mark.parametrize("tail", ["//", "/*", "plain"])
+def test_template_arrow_owns_all_interpolations(checkout, tail):
+    source = (
+        "function first() {}\nfunction last() {}\n"
+        "const label = () => `${first()}" + tail + "\n${last()}\nend`;\n"
+        "label();\n"
+    )
+    result = checkout.source("app.js", source)
+    assert result.returncode == 0, result.stderr
+    facts = checkout.analysis()
+    label = symbols(facts)["label"]
+    assert label.calls == {"first", "last"}
+    assert (label.start, label.end) == (3, 5)
+    assert facts.module.calls == {"label"}
+
+
+def test_js_arrow_does_not_stop_at_a_nested_declaration(checkout):
+    source = """\
+const label = () => `${rows.map(row => {
+  const mark = shade(row);
+  return mark;
+})}`
+function shade(row) { return row; }
+"""
+    result = checkout.source("app.js", source)
+    assert result.returncode == 0, result.stderr
+    facts = checkout.analysis()
+    by = symbols(facts)
+    assert by["label"].end == 4
+    assert by["label"].calls == {"shade"}
+    assert by["shade"].scope == ""
+    assert "mark" not in facts.globals
+    assert not facts.module.calls
+
+
+def test_class_expressions_belong_to_their_arrow(checkout):
+    source = """\
+const create = () =>
+    class Widget {}
+const choose = flag => flag ? class Left {} : class Right {};
+"""
+    result = checkout.source("app.js", source)
+    assert result.returncode == 0, result.stderr
+    by = symbols(checkout.analysis())
+    assert by["create"].end == 2
+    assert set(by) == {"create", "create.Widget", "choose", "choose.Left", "choose.Right"}
+
+
+def test_missing_template_terminator_after_interpolation(checkout):
+    result = checkout.source("app.js", "const label = () => `${first()}")
+    assert result.returncode == 1, result.stderr
+    assert checkout.audit["errors"] == [{"path": "app.js", "error": "ValueError", "line": None}]
+    assert checkout.audit["files"] == []
 
 
 def test_godot_declarations_nodes_and_edges(checkout):
