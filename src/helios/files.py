@@ -7,6 +7,16 @@ from fnmatch import fnmatchcase
 from functools import cache
 from pathlib import Path
 
+
+def visible(path: str) -> str:
+    """Return a UTF-8 path for reports, escaping surrogate-escaped bytes."""
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return path.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+    return path
+
+
 FORBIDDEN = {"kidsminecraft-serv", "pi-kids", ".factory", ".git"}
 EXCLUDE = {
     "addons",
@@ -68,13 +78,21 @@ def matches(path: str, pattern: str) -> bool:
 def inventory(root: Path, only: str):
     sources = []
     wiring = {}
+    errors = []
     pending = [root]
     while pending:
-        for path in pending.pop().iterdir():
+        directory = pending.pop()
+        try:
+            entries = list(directory.iterdir())
+        except OSError as exc:
+            rel = "." if directory == root else directory.relative_to(root).as_posix()
+            errors.append({"path": visible(rel), "error": type(exc).__name__, "line": None})
+            continue
+        for path in entries:
             if (
                 path.name.casefold() in FORBIDDEN
                 or path.name.startswith(".")
-                or path.name in EXCLUDE
+                or path.name.casefold() in EXCLUDE
             ):
                 continue
             if path.is_symlink():
@@ -83,11 +101,16 @@ def inventory(root: Path, only: str):
                 pending.append(path)
             elif path.is_file():
                 rel = path.relative_to(root).as_posix()
+                shown = visible(rel)
+                if shown != rel:
+                    if path.suffix in SOURCES and matches(shown, only):
+                        errors.append({"path": shown, "error": "UnicodeEncodeError", "line": None})
+                    continue
                 if path.suffix in SOURCES and matches(rel, only):
                     sources.append(rel)
                 if path.name in WIRING:
                     wiring[rel] = path
-    return sorted(sources), wiring
+    return sorted(sources), wiring, errors
 
 
 def read(path: Path) -> bytes:
@@ -122,17 +145,24 @@ def publish(out: Path, artifacts: dict[str, str]):
             new = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = new
+        modes = {}
+        mask = os.umask(0)
+        os.umask(mask)
+        created = 0o666 & ~mask
         for name in artifacts:
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
+                modes[name] = created
                 continue
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError("output files must be regular unlinked files")
+            modes[name] = stat.S_IMODE(info.st_mode)
         for name, body in artifacts.items():
             tmp = ".helios-" + secrets.token_hex(12)
-            raw = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=fd)
+            raw = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, modes[name], dir_fd=fd)
             try:
+                os.fchmod(raw, modes[name])
                 with os.fdopen(raw, "wb") as f:
                     f.write(body.encode("utf-8"))
                 os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)

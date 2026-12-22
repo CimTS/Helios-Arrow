@@ -109,8 +109,8 @@ def test_real_laf_and_aurora_all_languages(checkout, consumers):
     (checkout.root / "dashboard/server.py").write_text(
         "def render(n):\n" + "    n += 1\n" * 40 + "    return n\n"
     )
-    (checkout.root / "dashboard_ui.py").write_text("x = 1\n")
-    (checkout.root / "surface_baseline.json").write_text("{}\n")
+    (checkout.root / "dashboard/dashboard_ui.py").write_text("x = 1\n")
+    (checkout.root / "dashboard/surface_baseline.json").write_text("{}\n")
     (checkout.root / "camera.gd").write_text(
         "class_name Controller\nfunc pan():\n" + "    $Camera.move()\n" * 41
     )
