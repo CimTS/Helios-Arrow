@@ -4,6 +4,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from dataclasses import asdict
+from functools import cache
 from pathlib import Path
 
 from . import cards, files, godot, javascript, python, seams, wiring
@@ -62,6 +63,8 @@ def scan(repo: Path, *, project=None, max_lines=300, preload_warn_kb=40, only="*
     }
     selected, available, walk_errors = files.inventory(root, only)
     audit["errors"].extend(walk_errors)
+    # Sibling scripts share a page and worker. Re-read both on the next scan.
+    references = cache(wiring.browser_references)
     mentions = defaultdict(Counter)
     parsed = []
     for path in selected:
@@ -87,7 +90,7 @@ def scan(repo: Path, *, project=None, max_lines=300, preload_warn_kb=40, only="*
                 **_facts(facts),
                 "graph": graph,
                 "seams": cuts[:top],
-                "wiring": wiring.plan(path, facts.language, available),
+                "wiring": wiring.plan(path, facts.language, available, references=references),
             }
             row["preload"] = cards.budget(row)
             audit["files"].append(row)

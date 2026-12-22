@@ -157,6 +157,85 @@ def test_script_wiring_matches_the_local_path(checkout, src, local):
     assert ("script order at line 2" in backlog) == local
 
 
+@pytest.mark.parametrize(
+    ("folder", "src"),
+    [("site", "%67ame.js?v=1#app"), ("site#demo", "./game.js"), ("site", "/site/game%2Ejs")],
+)
+def test_encoded_script_and_page_paths_count_against_the_limit(checkout, folder, src):
+    site = checkout.root / folder
+    source = make_js(site)
+    page = site / "index.html"
+    markup = f'<!doctype html>\n<script src="{src}"></script>\n'.encode()
+    page.write_bytes(markup.ljust(75_001 - source.stat().st_size))
+    run = checkout.run("--only", "**/game.js", "--max-lines", "40")
+    assert run.returncode == 0, run.stderr
+    audit, backlog = checkout.compare_scan(only="**/game.js", max_lines=40)
+    [row] = audit["files"]
+    assert row["wiring"]["files"] == [
+        {"path": f"{folder}/index.html", "bytes": page.stat().st_size}
+    ]
+    assert "index.html script order at line 2" in row["wiring"]["notes"][0]
+    assert row["preload"]["total_bytes"] == 75_001
+    assert not audit["cards"] and not backlog
+
+
+@pytest.mark.parametrize(
+    ("worker", "expected"),
+    [
+        ('const files = [`./game.js`, "%76ersion.js?rev=2"];', ["sw.js", "version.js"]),
+        ('const files = ["/site/%67ame.js", "other/version.js"];', ["sw.js"]),
+        ('const files = ["./game.js"]; // "version.js"', ["sw.js"]),
+        ('const files = ["./game.js"]; const broken = "', ["sw.js"]),
+        ('const files = ["**/*.js"];', ["sw.js", "version.js"]),
+        ('const files = ["*.mjs"];', []),
+        ('const files = ["other/game.js"];', []),
+        ('const files = ["https://cdn.example/site/game.js"];', []),
+        ('const files = ["//cdn.example/site/game.js"];', []),
+        ('// "game.js"\nconst files = [];', []),
+    ],
+)
+def test_worker_matches_local_script_paths_and_extensions(checkout, worker, expected):
+    root = checkout.root / "site"
+    source = make_js(root)
+    (root / "sw.js").write_text(worker)
+    (root / "version.js").write_text("const version = 1;")
+    run = checkout.run("--only", "site/game.js", "--max-lines", "40")
+    assert run.returncode == 0, run.stderr
+    audit, backlog = checkout.compare_scan(only="site/game.js", max_lines=40)
+    [row] = audit["files"]
+    assert [item["path"] for item in row["wiring"]["files"]] == [f"site/{p}" for p in expected]
+    total = source.stat().st_size + sum((root / p).stat().st_size for p in expected)
+    assert row["preload"]["total_bytes"] == total
+    assert ("offline reload" in backlog) == bool(expected)
+
+
+def test_browser_inputs_are_read_once_per_scan_and_refreshed_on_rerun(checkout, monkeypatch):
+    from helios import wiring
+    from helios.scan import scan
+
+    root = checkout.root
+    make_js(root)
+    make_js(root, "other.js")
+    seen = []
+    read = wiring.read
+
+    def record(path):
+        seen.append(path.name)
+        return read(path)
+
+    monkeypatch.setattr(wiring, "read", record)
+    for target in ("game.js", "other.js"):
+        (root / "index.html").write_text(f'<script src="{target}"></script>')
+        (root / "sw.js").write_text(f'const files = ["{target}"];')
+        seen.clear()
+        audit, _ = scan(root, max_lines=40)
+        assert sorted(seen) == ["index.html", "sw.js"]
+        for row in audit["files"]:
+            if row["path"] != "sw.js":
+                paths = [r["path"] for r in row["wiring"]["files"]]
+                assert paths == (["index.html", "sw.js"] if row["path"] == target else [])
+
+
 def test_wiring_budget_skips_unreferenced_neighbors(checkout):
     make_js(checkout.root, "sw.js")
     (checkout.root / "version.js").write_text("const VERSION = 1;")
@@ -170,6 +249,56 @@ def test_wiring_budget_skips_unreferenced_neighbors(checkout):
         "sw.js": [],
         "version.js": [],
     }
+
+
+@pytest.mark.parametrize("target", ["dashboard/server.py", "nodes/aurora_nodes/dashboard_ui.py"])
+@pytest.mark.parametrize("total", [75_000, 75_001])
+def test_split_dashboard_layout_budgets_only_its_own_inputs(checkout, target, total):
+    root = checkout.root / "apps" / "one"
+    server = root / "dashboard/server.py"
+    ui = root / "nodes/aurora_nodes/dashboard_ui.py"
+    baseline = root / "nodes/tests/surface_baseline.json"
+    for path in (server, ui, baseline):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    server.write_text("def serve():\n" + "    pass\n" * 40)
+    ui.write_text("def render():\n" + "    pass\n" * 40)
+    source = root / target
+    extra = total - ui.stat().st_size - (server.stat().st_size if source == server else 0)
+    baseline.write_bytes(b"{}".ljust(extra))
+    for path in (ui, baseline):
+        other = root.parent / "two" / path.relative_to(root)
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_bytes(b"unrelated")
+
+    only = source.relative_to(checkout.root).as_posix()
+    run = checkout.run("--only", only, "--max-lines", "40")
+    assert run.returncode == 0, run.stderr
+    audit, backlog = checkout.compare_scan(only=only, max_lines=40)
+    [row] = audit["files"]
+    assert row["wiring"]["files"] == [
+        {"path": p.relative_to(checkout.root).as_posix(), "bytes": p.stat().st_size}
+        for p in (ui, baseline)
+        if p != source
+    ]
+    assert row["preload"]["total_bytes"] == total
+    assert bool(audit["cards"]) == bool(backlog) == (total == 75_000)
+    if backlog:
+        assert "Keep surface_baseline.json unchanged." in backlog
+        assert ("Exercise desktop and phone routes." in backlog) == (source == server)
+
+
+def test_unrelated_nodes_tests_do_not_add_a_dashboard_baseline(checkout):
+    root = checkout.root
+    (root / "dashboard").mkdir()
+    (root / "dashboard/server.py").write_text("pass\n")
+    (root / "nodes/tests").mkdir(parents=True)
+    (root / "nodes/tests/surface_baseline.json").write_text("{}")
+    (root / "nodes/aurora_nodes").mkdir()
+    (root / "nodes/aurora_nodes/dashboard_ui.py").symlink_to(root / "dashboard/server.py")
+    run = checkout.run()
+    assert run.returncode == 0, run.stderr
+    [row] = checkout.audit["files"]
+    assert not row["wiring"]["files"]
 
 
 def test_real_laf_and_aurora_all_languages(checkout, consumers):

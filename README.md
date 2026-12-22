@@ -108,11 +108,18 @@ eventual implementer.
 
 * For a browser script, Helios checks a sibling `index.html` for its load
   position, a sibling `sw.js` for precaching and `version.js` when referenced
-  by the worker, including when scanning the worker itself. Root-relative
-  script URLs assume the scanned directory is the web root.
+  by the worker, including when scanning the worker itself. Helios resolves
+  static script URLs relative to the page or worker, decodes percent escapes
+  and treats the scan root as the web root. External URLs and files in other
+  directories do not match a sibling by name alone. Dynamically constructed
+  URLs still need review.
 * For Python under `dashboard/` and for `dashboard_ui.py` itself, Helios
   counts sibling `dashboard_ui.py` and `surface_baseline.json` files as
-  compatibility inputs to preserve.
+  compatibility inputs to preserve. In Aurora's layout, the presence of
+  `nodes/aurora_nodes/dashboard_ui.py` beside the app's `dashboard/` tree
+  identifies the UI assembler. Scans of `dashboard/*.py` then include that
+  module and `nodes/tests/surface_baseline.json` when available. Scanning
+  the assembler itself also counts the baseline.
 * For Godot it recommends wiring the new script through `preload()` or
   `class_name` while keeping scene paths and callbacks intact. Existing
   resources referenced by the source are recorded as dependencies. They
