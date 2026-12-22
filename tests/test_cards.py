@@ -135,6 +135,7 @@ def test_wiring_budget_for_direct_targets(checkout, target, wiring, body, total)
     ("src", "local"),
     [
         (" ./game.js?v=2 ", True),
+        ("game.js ", True),
         ("/site/game.js#boot", True),
         ("../site/game.js", True),
         ("/other/game.js", False),

@@ -238,8 +238,8 @@ function* _unused() {}
     "statement",
     [
         "import('./page.js');",
-        "window.export = 1;",
-        "window?.import;",
+        "const flag = window.export && true;",
+        "const name = window?.import.name;",
         "const config = {import: true};",
         "class Config { import = 1; }",
         "class Config { export; }",
