@@ -172,6 +172,56 @@ def test_wiring_budget_skips_unreferenced_neighbors(checkout):
     }
 
 
+@pytest.mark.parametrize("target", ["dashboard/server.py", "nodes/aurora_nodes/dashboard_ui.py"])
+@pytest.mark.parametrize("total", [75_000, 75_001])
+def test_split_dashboard_layout_budgets_only_its_own_inputs(checkout, target, total):
+    root = checkout.root / "apps" / "one"
+    server = root / "dashboard/server.py"
+    ui = root / "nodes/aurora_nodes/dashboard_ui.py"
+    baseline = root / "nodes/tests/surface_baseline.json"
+    for path in (server, ui, baseline):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    server.write_text("def serve():\n" + "    pass\n" * 40)
+    ui.write_text("def render():\n" + "    pass\n" * 40)
+    source = root / target
+    extra = total - ui.stat().st_size - (server.stat().st_size if source == server else 0)
+    baseline.write_bytes(b"{}".ljust(extra))
+    for path in (ui, baseline):
+        other = root.parent / "two" / path.relative_to(root)
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_bytes(b"unrelated")
+
+    only = source.relative_to(checkout.root).as_posix()
+    run = checkout.run("--only", only, "--max-lines", "40")
+    assert run.returncode == 0, run.stderr
+    audit, backlog = checkout.compare_scan(only=only, max_lines=40)
+    [row] = audit["files"]
+    assert row["wiring"]["files"] == [
+        {"path": p.relative_to(checkout.root).as_posix(), "bytes": p.stat().st_size}
+        for p in (ui, baseline)
+        if p != source
+    ]
+    assert row["preload"]["total_bytes"] == total
+    assert bool(audit["cards"]) == bool(backlog) == (total == 75_000)
+    if backlog:
+        assert "Keep surface_baseline.json unchanged." in backlog
+        assert ("Exercise desktop and phone routes." in backlog) == (source == server)
+
+
+def test_unrelated_nodes_tests_do_not_add_a_dashboard_baseline(checkout):
+    root = checkout.root
+    (root / "dashboard").mkdir()
+    (root / "dashboard/server.py").write_text("pass\n")
+    (root / "nodes/tests").mkdir(parents=True)
+    (root / "nodes/tests/surface_baseline.json").write_text("{}")
+    (root / "nodes/aurora_nodes").mkdir()
+    (root / "nodes/aurora_nodes/dashboard_ui.py").symlink_to(root / "dashboard/server.py")
+    run = checkout.run()
+    assert run.returncode == 0, run.stderr
+    [row] = checkout.audit["files"]
+    assert not row["wiring"]["files"]
+
+
 def test_real_laf_and_aurora_all_languages(checkout, consumers):
     game = checkout.root / "site/slotchinko"
     make_js(game)

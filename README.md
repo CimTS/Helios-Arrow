@@ -112,7 +112,11 @@ eventual implementer.
   script URLs assume the scanned directory is the web root.
 * For Python under `dashboard/` and for `dashboard_ui.py` itself, Helios
   counts sibling `dashboard_ui.py` and `surface_baseline.json` files as
-  compatibility inputs to preserve.
+  compatibility inputs to preserve. In Aurora's layout, the presence of
+  `nodes/aurora_nodes/dashboard_ui.py` beside the app's `dashboard/` tree
+  identifies the UI assembler. Scans of `dashboard/*.py` then include that
+  module and `nodes/tests/surface_baseline.json` when available. Scanning
+  the assembler itself also counts the baseline.
 * For Godot it recommends wiring the new script through `preload()` or
   `class_name` while keeping scene paths and callbacks intact. Existing
   resources referenced by the source are recorded as dependencies. They
