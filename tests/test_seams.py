@@ -142,6 +142,34 @@ def test_exact_seam_limits(checkout, length, found):
     assert bool(checkout.ranked()[1]) == found
 
 
+@pytest.mark.parametrize(
+    ("filename", "start", "padding", "ending"),
+    [
+        ("app.gd", "func poem():", "    pass", '    return """café\nmiddle\nend"""'),
+        ("app.js", "const poem = () =>", "  // pad", "  `café\nmiddle\nend`;"),
+        ("app.js", "const poem = () =>", "  // pad", "  `café ${1}\n${2}\nend`;"),
+    ],
+)
+@pytest.mark.parametrize("length", [300, 301])
+def test_multiline_literal_finishes_the_seam(checkout, filename, start, padding, ending, length):
+    lines = [start] + [padding] * (length - 4) + ending.splitlines()
+    source = "\r\n".join(lines) + "\r\n"
+    result = checkout.source(filename, source + "\r\n")
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan(max_lines=1)
+    [row] = audit["files"]
+    [symbol] = row["symbols"]
+    assert symbol["end"] == length
+    if length == 300:
+        [seam] = row["seams"]
+        assert seam["lines"] == 300
+        assert seam["bytes"] == len(source.encode())
+        assert "poem (L1-300)" in backlog
+    else:
+        assert row["seams"] == []
+        assert not backlog
+
+
 def test_cross_file_references_suppress_dead_findings(checkout):
     (checkout.root / "one.py").write_text("def _used(): pass\ndef _lost(): pass\n")
     (checkout.root / "two.py").write_text("from one import _used\n_used()\n")

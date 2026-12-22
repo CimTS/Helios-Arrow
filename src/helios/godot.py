@@ -153,7 +153,7 @@ def analyze(text: str) -> Analysis:
                 name,
                 "function",
                 first.line,
-                tokens[stop - 1].line,
+                tokens[stop - 1].end_line,
                 private=name.startswith("_"),
                 callback=bool(HOOK.match(name)) or "rpc" in tags,
             )

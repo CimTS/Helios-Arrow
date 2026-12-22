@@ -20,6 +20,10 @@ class Token:
     column: int
 
     @property
+    def end_line(self):
+        return self.line + self.value.count("\n")
+
+    @property
     def literal(self):
         if self.value[0] in "'\"\x60" and self.value[0] == self.value[-1]:
             return self.value[1:-1]
@@ -47,8 +51,25 @@ def lex(text: str, *, godot=False) -> list[Token]:
     while i < len(text):
         c = text[i]
         keep = True
+        marker = None
         prev = result[-1].value if result else ""
-        if (godot and c == "#") or (not godot and text.startswith("//", i)):
+        if resume or c == "\x60":
+            j = _end(text, i if resume else i + 1, "\x60")
+            keep = not resume
+            if text.startswith("\x24{", j):
+                # Mark both ends of the template so an arrow's first interpolation
+                # cannot be mistaken for its block body. Keep expressions visible.
+                if not resume:
+                    result.append(Token("\x60", line, col))
+                interpolations.append(depth)
+                depth += 1
+                marker = "{"
+                j += 2
+                keep = False
+            elif resume:
+                marker = "\x60"
+            resume = False
+        elif (godot and c == "#") or (not godot and text.startswith("//", i)):
             j = text.find("\n", i)
             if j < 0:
                 break
@@ -58,16 +79,6 @@ def lex(text: str, *, godot=False) -> list[Token]:
             if j == 1:
                 raise ValueError("unterminated comment")
             keep = False
-        elif resume or c == "\x60":
-            j = _end(text, i if resume else i + 1, "\x60")
-            keep = not resume
-            resume = False
-            if text.startswith("\x24{", j):
-                interpolations.append(depth)
-                depth += 1
-                result.append(Token("{", line + text.count("\n", i, j), col))
-                j += 2
-                keep = False
         elif c in "'\"":
             delim = c * 3 if godot and text.startswith(c * 3, i) else c
             j = _end(text, i + len(delim), delim)
@@ -113,7 +124,11 @@ def lex(text: str, *, godot=False) -> list[Token]:
             col = len(part.rsplit("\n", 1)[1])
         else:
             col += j - i
+        if marker:
+            result.append(Token(marker, line, col - 1))
         i = j
+    if resume:
+        raise ValueError("unterminated string")
     return result
 
 

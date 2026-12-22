@@ -187,7 +187,7 @@ class Reader:
                 full,
                 kind,
                 self.tokens[start].line,
-                self.tokens[end].line,
+                self.tokens[end].end_line,
                 owner,
                 private=name.startswith(("_", "#")) or (kind == "function" and self.closed),
                 callback=name == "constructor"

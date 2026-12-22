@@ -222,6 +222,29 @@ function real(s) { return s; }
     assert by["outer"].calls == {"real"}
 
 
+@pytest.mark.parametrize("tail", ["//", "/*", "plain"])
+def test_template_arrow_owns_all_interpolations(checkout, tail):
+    source = (
+        "function first() {}\nfunction last() {}\n"
+        "const label = () => `${first()}" + tail + "\n${last()}\nend`;\n"
+        "label();\n"
+    )
+    result = checkout.source("app.js", source)
+    assert result.returncode == 0, result.stderr
+    facts = checkout.analysis()
+    label = symbols(facts)["label"]
+    assert label.calls == {"first", "last"}
+    assert (label.start, label.end) == (3, 5)
+    assert facts.module.calls == {"label"}
+
+
+def test_missing_template_terminator_after_interpolation(checkout):
+    result = checkout.source("app.js", "const label = () => `${first()}")
+    assert result.returncode == 1, result.stderr
+    assert checkout.audit["errors"] == [{"path": "app.js", "error": "ValueError", "line": None}]
+    assert checkout.audit["files"] == []
+
+
 def test_godot_declarations_nodes_and_edges(checkout):
     source = """\
 extends Node2D
