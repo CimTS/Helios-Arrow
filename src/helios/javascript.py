@@ -36,14 +36,24 @@ class Reader:
             for i, word in enumerate(self.v)
             if word in {"import", "export"}
             and self.v[i - 1] not in {".", "?."}
-            and self.v[i + 1] not in {"(", ":"}
+            and self.v[i + 1] not in {"(", ":", "=", ";", "}"}
         }
         self.closed = bool(self.module_keywords) or bool(
             re.search(r"(?m)^\s*;?\(\s*(?:function\b|\([^)]*\)\s*=>)", text)
         )
 
-    def _stop(self, i, hi, stops):
+    def _stop(self, i, hi, stops, *, arrow_body=False):
+        start = i
         while i < hi and self.v[i] not in stops:
+            # A declaration on a new line can end a semicolonless arrow, but
+            # declarations inside balanced expressions still belong to its body.
+            if (
+                arrow_body
+                and i > start
+                and self.v[i] in DECL | {"class", "function", "export"}
+                and self.tokens[i - 1].end_line < self.tokens[i].line
+            ):
+                break
             if self.v[i] in {"(", "[", "{"}:
                 i = self.match[i]
             i += 1
@@ -117,14 +127,7 @@ class Reader:
             if v[arrow] == "=>":
                 if v[arrow + 1] == "{":
                     return name, kind, j, arrow + 1, self.match[arrow + 1]
-                end = self._stop(arrow + 1, hi, {",", ";", "}", ")"})
-                for k in range(arrow + 2, end):
-                    if (
-                        v[k] in DECL | {"class", "function", "export"}
-                        and self.tokens[k - 1].line < self.tokens[k].line
-                    ):
-                        end = k
-                        break
+                end = self._stop(arrow + 1, hi, {",", ";", "}", ")"}, arrow_body=True)
                 return name, kind, j, arrow, end - 1
         return None
 

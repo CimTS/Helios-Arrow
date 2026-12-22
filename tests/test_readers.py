@@ -241,6 +241,9 @@ function* _unused() {}
         "window.export = 1;",
         "window?.import;",
         "const config = {import: true};",
+        "class Config { import = 1; }",
+        "class Config { export; }",
+        "class Config { export }",
     ],
 )
 def test_js_non_module_use_of_keywords_keeps_script_globals_public(checkout, statement):
@@ -318,6 +321,38 @@ def test_template_arrow_owns_all_interpolations(checkout, tail):
     assert label.calls == {"first", "last"}
     assert (label.start, label.end) == (3, 5)
     assert facts.module.calls == {"label"}
+
+
+def test_js_arrow_does_not_stop_at_a_nested_declaration(checkout):
+    source = """\
+const label = () => `${rows.map(row => {
+  const mark = shade(row);
+  return mark;
+})}`
+function shade(row) { return row; }
+"""
+    result = checkout.source("app.js", source)
+    assert result.returncode == 0, result.stderr
+    facts = checkout.analysis()
+    by = symbols(facts)
+    assert by["label"].end == 4
+    assert by["label"].calls == {"shade"}
+    assert by["shade"].scope == ""
+    assert "mark" not in facts.globals
+    assert not facts.module.calls
+
+
+def test_class_expressions_belong_to_their_arrow(checkout):
+    source = """\
+const create = () =>
+    class Widget {}
+const choose = flag => flag ? class Left {} : class Right {};
+"""
+    result = checkout.source("app.js", source)
+    assert result.returncode == 0, result.stderr
+    by = symbols(checkout.analysis())
+    assert by["create"].end == 2
+    assert set(by) == {"create", "create.Widget", "choose", "choose.Left", "choose.Right"}
 
 
 def test_missing_template_terminator_after_interpolation(checkout):
