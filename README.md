@@ -107,9 +107,11 @@ eventual implementer.
 
 * For a browser script, Helios checks a sibling `index.html` for its load
   position, a sibling `sw.js` for precaching and `version.js` when referenced
-  by the worker.
-* For dashboard Python it counts discovered `dashboard_ui.py` and
-  `surface_baseline.json` as compatibility inputs to preserve.
+  by the worker, including when scanning the worker itself. Root-relative
+  script URLs assume the scanned directory is the web root.
+* For Python under `dashboard/` and for `dashboard_ui.py` itself, Helios
+  counts sibling `dashboard_ui.py` and `surface_baseline.json` files as
+  compatibility inputs to preserve.
 * For Godot it recommends wiring the new script through `preload()` or
   `class_name` while keeping scene paths and callbacks intact. Existing
   resources referenced by the source are recorded as dependencies. They

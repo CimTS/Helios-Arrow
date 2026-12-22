@@ -101,6 +101,76 @@ def test_oversize_target_by_itself_never_becomes_a_card(checkout):
     assert audit["files"][0]["seams"] and not backlog
 
 
+@pytest.mark.parametrize(
+    ("target", "wiring", "body"),
+    [
+        ("sw.js", "version.js", b"const VERSION = 1;"),
+        ("dashboard_ui.py", "surface_baseline.json", b"{}"),
+        ("game.js", "index.html", b'<script src="/game.js?v=1#boot"></script>'),
+    ],
+)
+@pytest.mark.parametrize("total", [75_000, 75_001])
+def test_wiring_budget_for_direct_targets(checkout, target, wiring, body, total):
+    source = checkout.root / target
+    if target == "dashboard_ui.py":
+        source.write_text("def draw():\n" + "    pass\n" * 40)
+    else:
+        make_js(checkout.root, target)
+        if target == "sw.js":
+            with source.open("a") as worker:
+                worker.write('importScripts("version.js");\n')
+    extra = total - source.stat().st_size
+    (checkout.root / wiring).write_bytes(body.ljust(extra))
+
+    result = checkout.run("--only", target, "--max-lines", "40")
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan(only=target, max_lines=40)
+    [row] = audit["files"]
+    assert row["wiring"]["files"] == [{"path": wiring, "bytes": extra}]
+    assert row["preload"]["total_bytes"] == total
+    assert bool(audit["cards"]) == bool(backlog) == (total == 75_000)
+
+
+@pytest.mark.parametrize(
+    ("src", "local"),
+    [
+        (" ./game.js?v=2 ", True),
+        ("/site/game.js#boot", True),
+        ("../site/game.js", True),
+        ("/other/game.js", False),
+        ("//cdn.example/site/game.js", False),
+        ("https://cdn.example/site/game.js", False),
+        ("//[bad-host", False),
+    ],
+)
+def test_script_wiring_matches_the_local_path(checkout, src, local):
+    site = checkout.root / "site"
+    make_js(site)
+    html = site / "index.html"
+    html.write_text(f'<!doctype html>\n<script src="{src}"></script>')
+    result = checkout.run("--max-lines", "40")
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan(max_lines=40)
+    [row] = audit["files"]
+    assert row["preload"]["wiring_bytes"] == (html.stat().st_size if local else 0)
+    assert ("script order at line 2" in backlog) == local
+
+
+def test_wiring_budget_skips_unreferenced_neighbors(checkout):
+    make_js(checkout.root, "sw.js")
+    (checkout.root / "version.js").write_text("const VERSION = 1;")
+    (checkout.root / "surface_baseline.json").write_text("{}")
+    (checkout.root / "other.py").write_text("pass")
+    result = checkout.run()
+    assert result.returncode == 0, result.stderr
+    audit, _ = checkout.compare_scan()
+    assert {r["path"]: r["wiring"]["files"] for r in audit["files"]} == {
+        "other.py": [],
+        "sw.js": [],
+        "version.js": [],
+    }
+
+
 def test_real_laf_and_aurora_all_languages(checkout, consumers):
     game = checkout.root / "site/slotchinko"
     make_js(game)
