@@ -3,50 +3,63 @@
 import re
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
-from urllib.parse import urljoin
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from .files import read
+from .tokens import lex
 
 CAP = 75_000
-QUOTED = re.compile(r"""(['"])(.*?)(?<!\\)\1""")
-URL = re.compile(r"""https?://[^\s'"\\]+""")
-ALL_SCRIPTS = {"*.js", "**/*.js", "*.mjs", "**/*.mjs"}
+QUOTED = re.compile(r"""(['"\x60])(.*?)(?<!\\)\1""")
+
+
+def _local_path(page, src):
+    """Resolve a static URL relative to a repository path, without fetching it."""
+    try:
+        url = urlsplit(urljoin("/" + quote(page), src.strip()))
+    except ValueError:
+        return None
+    if url.scheme or url.netloc:
+        return None
+    return unquote(url.path).removeprefix("/")
 
 
 class Scripts(HTMLParser):
     def __init__(self, page):
         super().__init__()
-        self.page = "/" + page
+        self.page = page
         self.scripts = {}
 
     def handle_starttag(self, tag, attrs):
-        if tag == "script":
-            src = (dict(attrs).get("src") or "").strip().split("?")[0].split("#")[0]
-            try:
-                # Resolve local references against the page. Remote URLs retain their host.
-                path = urljoin(self.page, src)
-            except ValueError:
-                return  # Malformed URL in an unrelated script tag.
-            self.scripts[path] = self.getpos()[0]
+        if tag == "script" and (src := dict(attrs).get("src")):
+            if path := _local_path(self.page, src):
+                self.scripts[path] = self.getpos()[0]
 
 
-def _tokens(text):
-    found = [match.group(2) for match in QUOTED.finditer(text)]
-    found.extend(match.group(0) for match in URL.finditer(text))
-    for token in found:
-        cleaned = token.split("?", 1)[0].split("#", 1)[0].removeprefix("./")
-        if cleaned:
-            yield cleaned
+def _worker_paths(sw, text):
+    try:
+        tokens = lex(text)
+    except ValueError:
+        # An unfinished worker should not prevent analysis of its neighbors.
+        literals = (match.group(2) for match in QUOTED.finditer(text))
+    else:
+        literals = filter(None, (t.literal for t in tokens))
+    return {path for src in literals if (path := _local_path(sw, src))}
 
 
-def _referenced(text, relative, basename):
-    tokens = list(_tokens(text))
-    if any(token in ALL_SCRIPTS for token in tokens):
-        return True
-    for token in tokens:
-        if token == relative or token == basename or PurePosixPath(token).name == basename:
-            return True
-    return False
+def browser_references(name, path):
+    text = read(path).decode("utf-8", "replace")
+    if path.name == "sw.js":
+        return _worker_paths(name, text)
+    scripts = Scripts(name)
+    scripts.feed(text)
+    return scripts.scripts
+
+
+def _referenced(paths, source):
+    glob = "*" + source.suffix
+    return any(
+        str(path) in paths for path in (source, source.parent / glob, source.parent / "**" / glob)
+    )
 
 
 def _unique(items):
@@ -74,7 +87,7 @@ def _dashboard_inputs(source, available):
     return sorted(candidates)
 
 
-def plan(path, language, available):
+def plan(path, language, available, *, references=browser_references):
     source = PurePosixPath(path)
     files = []
     notes = []
@@ -91,18 +104,17 @@ def plan(path, language, available):
             str(source.with_name(n)) for n in ("index.html", "sw.js", "version.js")
         )
         if html in available:
-            scripts = Scripts(html)
-            scripts.feed(read(available[html]).decode("utf-8", "replace"))
-            if (line := scripts.scripts.get("/" + path)) and include(html):
+            scripts = references(html, available[html])
+            if (line := scripts.get(path)) and include(html):
                 notes.append(
                     f"Preserve index.html script order at line {line}. Load the new dependency before its consumer."
                 )
                 verify.append("Check startup in script order.")
         if sw in available:
-            worker = read(available[sw]).decode("utf-8", "replace")
-            if path == sw or _referenced(worker, path, source.name):
+            paths = references(sw, available[sw])
+            if path == sw or _referenced(paths, source):
                 include(sw)
-                version_hit = _referenced(worker, version, "version.js")
+                version_hit = _referenced(paths, PurePosixPath(version))
                 build = " and version.js" if version_hit and include(version) else ""
                 notes.append(f"Refresh the sw.js precache{build} with the project cache workflow.")
                 verify.append("Check a fresh install and offline reload.")
