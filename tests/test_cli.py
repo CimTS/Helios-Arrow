@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -58,6 +60,28 @@ def test_repeatable_across_hash_seeds_and_external_output_only(checkout, tmp_pat
     assert run(root, tmp_path / "1", "--max-lines", "40") == 0
     assert contents(tmp_path / "1") == outputs[0]
     assert contents(root) == initial
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_scan_keeps_new_reports_private_and_preserves_existing_modes(checkout, reuse):
+    out = checkout.out
+    expected = {"report.md": 0o600, "audit.json": 0o600, "proposed_split_cards.md": 0o600}
+    (checkout.root / "local.py").write_text("def _internal(): pass\n")
+    if reuse:
+        out.mkdir()
+        out.chmod(0o750)
+        expected["report.md"] = 0o640
+        (out / "report.md").touch()
+        (out / "report.md").chmod(0o640)
+    previous = os.umask(0o022)
+    try:
+        result = checkout.run()
+    finally:
+        os.umask(previous)
+    assert result.returncode == 0, result.stderr
+    assert {p.name: stat.S_IMODE(p.stat().st_mode) for p in out.iterdir()} == expected
+    assert stat.S_IMODE(out.stat().st_mode) == (0o750 if reuse else 0o700)
+    assert "_internal" in (out / "report.md").read_text()
 
 
 def test_never_imports_or_executes_target_or_reads_links_and_control_dirs(checkout, tmp_path):

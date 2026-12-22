@@ -35,9 +35,10 @@ the output directory. It refuses outputs in the target worktree, including
 when scanning a subtree. It rejects linked roots, linked output paths and
 multiply linked output files. It skips links, hidden directories, vendor
 trees, dependency caches and build outputs. The `kidsminecraft-serv`,
-`pi-kids`, `.git` and `.factory` path components are excluded. Reusing an
-output directory replaces the three previous reports. Use a separate
-directory per project.
+`pi-kids`, `.git` and `.factory` path components are excluded. Helios creates
+new directories and reports with owner-only access (`0700` and `0600`, subject
+to umask). Reusing a directory preserves its permissions and the modes of
+reports it replaces. Use a separate directory per project.
 
 ## Read the results
 
