@@ -74,7 +74,25 @@ def lex(text: str, *, godot=False) -> list[Token]:
         elif (
             not godot
             and c == "/"
-            and prev in {"", "(", "[", "=", ",", ":", "!", "?", "return", "=>", "&", "|", ";"}
+            and prev
+            in {
+                "",
+                "(",
+                "[",
+                "=",
+                ",",
+                ":",
+                "!",
+                "?",
+                "return",
+                "=>",
+                "&",
+                "|",
+                ";",
+                "}",
+                "typeof",
+                "instanceof",
+            }
             and (pattern := REGEX.match(text, i))
         ):
             j = pattern.end()

@@ -60,7 +60,8 @@ def scan(repo: Path, *, project=None, max_lines=300, preload_warn_kb=40, only="*
         "files": [],
         "errors": [],
     }
-    selected, available = files.inventory(root, only)
+    selected, available, walk_errors = files.inventory(root, only)
+    audit["errors"].extend(walk_errors)
     mentions = defaultdict(Counter)
     parsed = []
     for path in selected:
@@ -98,8 +99,13 @@ def scan(repo: Path, *, project=None, max_lines=300, preload_warn_kb=40, only="*
             )
     for row, facts in parsed:
         row["dead_helpers"] = facts.dead(mentions[facts.language])
+    audit["errors"].sort(key=lambda item: item["path"])
     backlog = cards.propose(audit)
     return audit, backlog
+
+
+def _cell(value):
+    return str(value).replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("|", "\\|")
 
 
 def report(audit):
@@ -125,12 +131,12 @@ def report(audit):
             if row[key]
         ]
         lines.append(
-            f"| {row['path']} | {row['lines']} | {row['bytes']} | {', '.join(flags)} | "
+            f"| {_cell(row['path'])} | {row['lines']} | {row['bytes']} | {', '.join(flags)} | "
             f"{len(row['dead_helpers'])} | {len(row['unused_imports'])} |"
         )
     for error in audit["errors"]:
         lines.append(
-            f"- Skipped {error['path']} ({error['error']}, line {error['line'] or 'unknown'})"
+            f"- Skipped {_cell(error['path'])} ({error['error']}, line {error['line'] or 'unknown'})"
         )
     lines.extend(["", "## Reference checks", ""])
     for row in rows:
