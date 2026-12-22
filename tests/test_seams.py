@@ -170,6 +170,28 @@ def test_multiline_literal_finishes_the_seam(checkout, filename, start, padding,
         assert not backlog
 
 
+@pytest.mark.parametrize("position", ["start", "end"])
+def test_seam_cannot_share_a_line_with_an_unmoved_sibling(checkout, position):
+    body = "function big() {\n" + "  work();\n" * 38 + "}"
+    sibling = "function onLoad() {}"
+    source = f"{sibling} {body}" if position == "start" else f"{body} {sibling}"
+    result = checkout.source("split.js", source + "\n")
+    assert result.returncode == 0, result.stderr
+    audit, backlog = checkout.compare_scan(max_lines=1)
+    [row] = audit["files"]
+    assert {s["name"] for s in row["symbols"]} == {"big", "onLoad"}
+    assert row["seams"] == []
+    assert not backlog
+
+
+def test_shared_parent_lines_can_only_move_with_the_whole_closure(checkout):
+    source = "function outer() { function nested() {\n" + "  work();\n" * 38 + "} nested(); }\n"
+    result = checkout.source("closure.js", source)
+    assert result.returncode == 0, result.stderr
+    [row] = checkout.audit["files"]
+    assert [names(seam) for seam in row["seams"]] == [["outer"]]
+
+
 def test_cross_file_references_suppress_dead_findings(checkout):
     (checkout.root / "one.py").write_text("def _used(): pass\ndef _lost(): pass\n")
     (checkout.root / "two.py").write_text("from one import _used\n_used()\n")
