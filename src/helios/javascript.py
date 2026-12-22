@@ -30,10 +30,16 @@ class Reader:
         self.result.mentions.update(mentions(self.tokens))
         self.blocks = {"": Block(self.result.module)}
         self.public_objects = set()
-        self.closed = (
-            bool(re.search(r"(?m)^\s*;?\(\s*(?:function\b|\([^)]*\)\s*=>)", text))
-            or "export" in self.v
-            or "import" in self.v
+        # Dynamic import() and properties named import/export also occur in classic scripts.
+        self.module_keywords = {
+            i
+            for i, word in enumerate(self.v)
+            if word in {"import", "export"}
+            and self.v[i - 1] not in {".", "?."}
+            and self.v[i + 1] not in {"(", ":"}
+        }
+        self.closed = bool(self.module_keywords) or bool(
+            re.search(r"(?m)^\s*;?\(\s*(?:function\b|\([^)]*\)\s*=>)", text)
         )
 
     def _stop(self, i, hi, stops):
@@ -124,7 +130,7 @@ class Reader:
 
     def _module_syntax(self, i, hi):
         v = self.v
-        if v[i] == "import" and v[i + 1] not in {"(", "."}:
+        if i in self.module_keywords and v[i] == "import" and v[i + 1] != ".":
             end = self._stop(i + 1, hi, {"from", ";"})
             if v[end] == "from":
                 for k in range(i + 1, end):
@@ -132,7 +138,7 @@ class Reader:
                         self.result.imports[v[k]] = (
                             self.tokens[end + 1].literal or "" if end + 1 < hi else ""
                         )
-        if v[i] == "export":
+        if i in self.module_keywords and v[i] == "export":
             j = i + 1 + (v[i + 1] == "default")
             if v[j] == "{":
                 for k in range(j + 1, self.match[j]):
@@ -140,6 +146,8 @@ class Reader:
                         self.result.exports.add(v[k])
             else:
                 while v[j] in DECL | {"async", "function", "class"}:
+                    j += 1
+                if v[j] == "*" and v[j - 1] == "function":
                     j += 1
                 if WORD.fullmatch(v[j]):
                     self.result.exports.add(v[j])
